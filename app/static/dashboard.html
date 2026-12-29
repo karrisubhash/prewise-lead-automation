@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lead dashboard</title>
+<style>
+body{font:14px/1.5 system-ui,sans-serif;margin:24px;color:#1c2430}
+input,button{font:inherit;padding:6px 10px}table{border-collapse:collapse;width:100%;margin-top:14px}
+th,td{border-bottom:1px solid #e1e5ea;padding:7px;text-align:left;vertical-align:top}
+.wrap{overflow-x:auto}.hot{color:#b3261e;font-weight:700}.warm{color:#9a6200;font-weight:700}.cold,.spam{color:#687385}
+pre{white-space:pre-wrap;background:#f4f6f8;padding:12px;border-radius:6px}
+</style>
+<h1>Leads</h1>
+<input id="token" type="password" placeholder="Admin token"> <button id="load">Load</button>
+<input id="file" type="file" accept=".csv"> <button id="import">Import CSV</button> <button id="run">Send due follow-ups</button>
+<p id="msg" role="status"></p>
+<div class="wrap"><table><thead><tr><th>#</th><th>Lead</th><th>Source</th><th>Score</th><th>Why</th><th>Status</th><th>Actions</th></tr></thead><tbody id="rows"></tbody></table></div>
+<h2>History</h2><pre id="history">Pick a lead.</pre>
+<script>
+const $ = id => document.getElementById(id);
+async function api(path, opts = {}) {
+  const r = await fetch(path, {...opts, headers: {'X-Admin-Token': $('token').value, ...(opts.headers || {})}});
+  const d = await r.json();
+  if (!r.ok) { $('msg').textContent = d.detail; throw new Error(d.detail); }
+  return d;
+}
+function cell(tr, text, cls) {  // textContent only: lead data is untrusted
+  const td = tr.insertCell(); td.textContent = text; if (cls) td.className = cls; return td;
+}
+function button(td, label, fn) {
+  const b = document.createElement('button'); b.textContent = label; b.onclick = fn; td.append(b, ' ');
+}
+async function load() {
+  const leads = await api('/api/leads'); $('rows').replaceChildren();
+  for (const l of leads) {
+    const tr = $('rows').insertRow();
+    cell(tr, l.id); cell(tr, [l.name, l.company, l.email, l.phone].filter(Boolean).join(' · '));
+    cell(tr, l.sources); cell(tr, `${l.score} ${l.band}`, l.band);
+    cell(tr, JSON.parse(l.reasons || '[]').join(', '));
+    cell(tr, l.status + (l.handover_reason ? ': ' + l.handover_reason : '') + (l.followups_sent ? ` (${l.followups_sent} sent)` : ''));
+    const td = cell(tr, '');
+    button(td, 'History', async () => {
+      const ev = await api(`/api/leads/${l.id}/events`);
+      $('history').textContent = `Lead #${l.id}\n${l.message}\n\n` + ev.map(e => `${e.at}  ${e.kind}  ${e.detail}`).join('\n');
+    });
+    button(td, 'Log reply', async () => {
+      const text = prompt('Reply from the lead'); if (!text) return;
+      await api(`/api/leads/${l.id}/reply`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text})}); load();
+    });
+    button(td, 'Close', async () => { await api(`/api/leads/${l.id}/close`, {method: 'POST'}); load(); });
+  }
+  $('msg').textContent = `${leads.length} leads`;
+}
+$('load').onclick = load;
+$('run').onclick = async () => { const d = await api('/api/tasks/run-followups', {method: 'POST'}); await load(); $('msg').textContent = `${d.sent} follow-ups sent`; };
+$('import').onclick = async () => {
+  if (!$('file').files[0]) return;
+  const form = new FormData(); form.append('file', $('file').files[0]);
+  const d = await api('/api/import/csv', {method: 'POST', body: form}); await load();
+  $('msg').textContent = `${d.imported} imported, ${d.errors.length} rejected` + d.errors.map(e => ` | line ${e.line}: ${e.error}`).join('');
+};
+</script>
+</html>
