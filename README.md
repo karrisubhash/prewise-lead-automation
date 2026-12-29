@@ -3,7 +3,7 @@
 Captures leads from three sources, removes duplicates, qualifies and scores them, stores them, then
 either follows up by email or hands the lead to a person.
 
-**Demo video (1 minute):** [demo/demo.webm](demo/demo.webm)
+**Demo video (1 minute):** https://karrisubhash.github.io/prewise-lead-automation/demo/
 
 ```
 web form ─┐
