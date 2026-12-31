@@ -1,17 +1,124 @@
-"""Score labelled enquiries and report agreement. Uses the model if LLM_API_KEY is set, else rules."""
+"""Run the whole workflow on evals/cases.json and write results.json and docs/EVALUATION_RESULTS.md.
+
+Always runs the keyword rules. With LLM_API_KEY set (environment or .env) it also runs both
+extraction prompts, so the three can be compared on the same leads.
+"""
 import json
+import os
+import statistics
 import sys
+import tempfile
+import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app import llm, qualify  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+for line in (ROOT / ".env").read_text(encoding="utf-8").splitlines() if (ROOT / ".env").exists() else []:
+    k, sep, v = line.partition("=")
+    if sep and v.strip() and k.startswith("LLM_"):
+        os.environ.setdefault(k.strip(), v.strip())
 
-cases = json.loads((Path(__file__).parent / "cases.json").read_text(encoding="utf-8"))
-right = 0
-for i, case in enumerate(cases, 1):
-    facts = qualify.extract(case["message"])
-    total, band, _ = qualify.score(facts, case.get("email"), None, case.get("company"))
-    ok = band == case["band"]
-    right += ok
-    print(f"{i:2} {'ok  ' if ok else 'MISS'} expected={case['band']:5} got={band:5} score={total:3} via={facts.method}")
-print(f"\n{right}/{len(cases)} correct ({'model' if llm.available() else 'rules only'})")
+from app import db, llm, pipeline, qualify  # noqa: E402
+
+BANDS = ["hot", "warm", "cold"]
+ROUTE = {"booking_offered": "booking", "qualifying": "clarify", "follow_up_sent": "nurture",
+         "parked": "parked", "handed_over": "handover", "opted_out": "opted_out", "closed": "discarded"}
+# Price per million tokens (input, output), US dollars. Set for the model used.
+PRICE = (float(os.environ.get("LLM_PRICE_IN", "0.59")), float(os.environ.get("LLM_PRICE_OUT", "0.79")))
+
+
+def matches(field, expected, got):
+    if field == "budget":
+        return expected.replace(",", "") in got.replace(",", "")
+    return str(got).lower() == str(expected).lower()
+
+
+def run(name: str, cases: list) -> dict:
+    key = os.environ.pop("LLM_API_KEY", None) if name == "rules" else os.environ.get("LLM_API_KEY")
+    if name != "rules":
+        os.environ["PROMPT_VERSION"] = name
+    for var in ("SMTP_HOST", "ALERT_WEBHOOK_URL"):
+        os.environ.pop(var, None)
+    os.environ["DB_PATH"] = str(Path(tempfile.mkdtemp()) / "eval.db")
+    llm.usage.update(prompt_tokens=0, completion_tokens=0, calls=0)
+    rows, ids = [], {}
+    for c in cases:
+        start = time.perf_counter()
+        lead = pipeline.ingest(pipeline.LeadIn(**c["lead"]), c["source"])
+        seconds = time.perf_counter() - start
+        ids[c["id"]] = lead["id"]
+        facts = json.loads(lead["facts"])
+        got_route = ROUTE[lead["status"]]
+        fields = {k: (matches(k, v, facts.get(k, "")), v, facts.get(k)) for k, v in c["expect"].items()}
+        rows.append({"id": c["id"], "category": c["category"], "message": c["lead"]["message"],
+                     "expected": c["band"], "got": lead["band"], "score": lead["score"],
+                     "confidence": lead["confidence"], "expected_route": c["route"], "route": got_route,
+                     "fields": fields, "seconds": seconds, "method": facts["method"],
+                     "dedupe_ok": lead["id"] == ids[c["same_as"]] if "same_as" in c else None})
+        if llm.available():
+            time.sleep(float(os.environ.get("EVAL_PAUSE", "3")))  # stay under free-tier rate limits
+    with db.connect() as con:
+        stored = con.execute("SELECT COUNT(*) FROM leads").fetchone()[0]
+        sends = con.execute("SELECT COUNT(*) FROM events WHERE kind LIKE 'follow_up_dry%'").fetchone()[0]
+    if key:
+        os.environ["LLM_API_KEY"] = key
+
+    matrix = {e: {g: sum(r["expected"] == e and r["got"] == g for r in rows) for g in BANDS} for e in BANDS}
+    per_class = {}
+    for b in BANDS:
+        tp = matrix[b][b]
+        predicted, actual = sum(matrix[e][b] for e in BANDS), sum(matrix[b].values())
+        per_class[b] = {"precision": tp / predicted if predicted else 0, "recall": tp / actual if actual else 0}
+    checks = [f[0] for r in rows for f in r["fields"].values()]
+    dups = [r["dedupe_ok"] for r in rows if r["dedupe_ok"] is not None]
+    cost = (llm.usage["prompt_tokens"] * PRICE[0] + llm.usage["completion_tokens"] * PRICE[1]) / 1e6
+    return {
+        "name": name, "cases": len(rows), "accuracy": sum(r["expected"] == r["got"] for r in rows) / len(rows),
+        "hot_recall": per_class["hot"]["recall"], "matrix": matrix, "per_class": per_class,
+        "field_accuracy": sum(checks) / len(checks), "field_checks": len(checks),
+        "routing_accuracy": sum(r["expected_route"] == r["route"] for r in rows) / len(rows),
+        "dedupe_correct": f"{sum(dups)}/{len(dups)}", "leads_stored": stored, "messages_sent": sends,
+        "median_seconds": statistics.median(r["seconds"] for r in rows),
+        "max_seconds": max(r["seconds"] for r in rows), "cost_per_lead_usd": cost / len(rows),
+        "model_calls": llm.usage["calls"],
+        "fallbacks": sum(r["method"] == "rules_after_llm_error" for r in rows), "rows": rows,
+    }
+
+
+def report(runs: list) -> str:
+    pct = lambda x: f"{x:.0%}"
+    out = [f"# Evaluation results\n\nGenerated by `python evals/run_evals.py` on {runs[0]['cases']} synthetic leads. "
+           "Do not edit by hand.\n",
+           "| Variant | Score accuracy | Hot recall | Field accuracy | Routing | Duplicates | Median latency | Cost per lead |",
+           "|---|---|---|---|---|---|---|---|"]
+    for r in runs:
+        out.append(f"| {r['name']} | {pct(r['accuracy'])} | {pct(r['hot_recall'])} | {pct(r['field_accuracy'])} | "
+                   f"{pct(r['routing_accuracy'])} | {r['dedupe_correct']} | {r['median_seconds'] * 1000:.0f} ms | "
+                   f"${r['cost_per_lead_usd']:.6f} |")
+    for r in runs:
+        out.append(f"\n## {r['name']}\n\nConfusion matrix (rows: expected, columns: predicted)\n")
+        out += ["| | hot | warm | cold | precision | recall |", "|---|---|---|---|---|---|"]
+        for b in BANDS:
+            m, c = r["matrix"][b], r["per_class"][b]
+            out.append(f"| **{b}** | {m['hot']} | {m['warm']} | {m['cold']} | {pct(c['precision'])} | {pct(c['recall'])} |")
+        if r["fallbacks"]:
+            out.append(f"\n{r['fallbacks']} leads fell back to rules after a model error.")
+        out.append("\nMisses\n\n| # | Message | Expected | Got |\n|---|---|---|---|")
+        for row in r["rows"]:
+            wrong = [f"{k}: {v[1]} → {v[2] or 'empty'}" for k, v in row["fields"].items() if not v[0]]
+            if row["expected"] != row["got"] or row["expected_route"] != row["route"] or wrong:
+                text = row["message"][:70].replace("|", "/")
+                out.append(f"| {row['id']} | {text} | {row['expected']}, {row['expected_route']} | "
+                           f"{row['got']}, {row['route']}{'; ' + '; '.join(wrong) if wrong else ''} |")
+    return "\n".join(out) + "\n"
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    cases = json.loads((ROOT / "evals" / "cases.json").read_text(encoding="utf-8"))
+    names = ["rules"] + (["extract_v1", "extract_v2"] if llm.available() else [])
+    runs = [run(n, cases) for n in names]
+    (ROOT / "evals" / "results.json").write_text(json.dumps(runs, ensure_ascii=False, indent=1), encoding="utf-8")
+    text = report(runs)
+    (ROOT / "docs" / "EVALUATION_RESULTS.md").write_text(text, encoding="utf-8")
+    print(text)
