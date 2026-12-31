@@ -1,0 +1,7 @@
+[
+ {"id": "ig-501", "type": "dm", "from": {"username": "urbanfit.hq", "name": "Arjun"},
+  "text": "Founder of UrbanFit here. Looking for Instagram marketing, we can spend 80k per month, starting immediately."},
+ {"id": "ig-502", "type": "comment", "from": {"username": "chintu_07", "name": "Chintu"}, "text": "Just browsing, nice page."},
+ {"id": "ig-503", "type": "lead_form", "from": {"username": "glow.salon", "name": "Anu"},
+  "fields": {"email": "anu@glowsalon.in", "consent": true, "message": "I need a website for my salon."}}
+]

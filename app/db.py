@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -11,14 +12,18 @@ LOCK = threading.RLock()
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS leads(
   id INTEGER PRIMARY KEY,
-  name TEXT, email TEXT, phone TEXT, company TEXT,
+  name TEXT, email TEXT, phone TEXT, instagram TEXT, company TEXT,
   sources TEXT NOT NULL,
   message TEXT,
   consent INTEGER NOT NULL DEFAULT 0,
   facts TEXT,
   score INTEGER NOT NULL DEFAULT 0,
   band TEXT,
+  confidence REAL,
   reasons TEXT,
+  owner TEXT NOT NULL DEFAULT 'automation',
+  plan TEXT,
+  booked_slot TEXT,
   status TEXT NOT NULL DEFAULT 'new',
   handover_reason TEXT,
   followups_sent INTEGER NOT NULL DEFAULT 0,
@@ -34,6 +39,13 @@ CREATE TABLE IF NOT EXISTS events(
   kind TEXT NOT NULL, detail TEXT
 );
 CREATE TABLE IF NOT EXISTS seen_external(key TEXT PRIMARY KEY, lead_id INTEGER);
+CREATE TABLE IF NOT EXISTS audit(
+  id INTEGER PRIMARY KEY, lead_id INTEGER, at TEXT NOT NULL,
+  input TEXT, model_output TEXT, decision TEXT, action TEXT, model TEXT, prompt_version TEXT
+);
+CREATE TABLE IF NOT EXISTS errors(
+  id INTEGER PRIMARY KEY, lead_id INTEGER, at TEXT NOT NULL, stage TEXT NOT NULL, error TEXT, payload TEXT
+);
 """
 
 
@@ -75,3 +87,20 @@ def update(con, lead_id: int, **fields):
 def row(con, lead_id: int) -> dict | None:
     r = con.execute("SELECT * FROM leads WHERE id=?", (lead_id,)).fetchone()
     return dict(r) if r else None
+
+
+def mask(text: str) -> str:
+    """Hide emails and phone numbers before text goes to logs or the audit trail."""
+    text = re.sub(r"([\w.+-])[\w.+-]*@([\w-]+\.[\w.]+)", r"\1***@\2", text or "")
+    return re.sub(r"\+?\d[\d\s-]{6,}\d(?=\d\d\b)", "******", text)
+
+
+def audit(con, lead_id, message: str, output: str, decision: str, action: str, model: str, version: str):
+    con.execute("INSERT INTO audit(lead_id, at, input, model_output, decision, action, model, prompt_version) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (lead_id, stamp(), mask(message)[:2000], mask(output), decision, action, model, version))
+
+
+def error(con, lead_id, stage: str, error_name: str, payload: str = ""):
+    con.execute("INSERT INTO errors(lead_id, at, stage, error, payload) VALUES(?,?,?,?,?)",
+                (lead_id, stamp(), stage, error_name, mask(payload)[:2000]))

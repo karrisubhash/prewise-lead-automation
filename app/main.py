@@ -3,7 +3,9 @@ import csv
 import hashlib
 import hmac
 import io
+import json
 import logging
+import sqlite3
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
@@ -13,7 +15,8 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field, ValidationError
 
-from . import config, db, pipeline
+from . import config, db, instagram, pipeline
+from .status import InvalidTransition, set_status
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("leads")
@@ -87,9 +90,7 @@ def from_form(lead: FormLead):
     return {"ok": True}  # the score is internal; never tell the visitor
 
 
-# Source 2: signed webhook (ad lead forms, chat tools, Zapier, n8n)
-@app.post("/webhooks/inbound")
-async def from_webhook(request: Request, x_signature: str = Header("")):
+async def verified_body(request: Request, x_signature: str = Header("")) -> bytes:
     secret = config.get("WEBHOOK_SECRET")
     if not secret:
         raise HTTPException(503, "webhook secret is not configured")
@@ -97,15 +98,48 @@ async def from_webhook(request: Request, x_signature: str = Header("")):
     expected = "sha256=" + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected.encode(), x_signature.encode()):
         raise HTTPException(401, "bad signature")
+    return raw
+
+
+def queue_error(stage: str, error: str, payload: str):
+    with db.connect() as con:
+        db.error(con, None, stage, error, payload)
+
+
+async def store(lead: pipeline.LeadIn, source: str, raw: bytes) -> dict:
+    """Run the workflow. A failed database write goes to the error queue and the sender is asked to retry."""
     try:
-        lead = pipeline.LeadIn.model_validate_json(raw)
-    except ValidationError as exc:
-        raise HTTPException(422, [e["msg"] for e in exc.errors()])
-    result = await asyncio.to_thread(pipeline.ingest, lead, "webhook")
+        result = await asyncio.to_thread(pipeline.ingest, lead, source)
+    except sqlite3.Error as exc:
+        log.error("CRM write failed: %s", type(exc).__name__)
+        Path("dead_letter.jsonl").open("a", encoding="utf-8").write(raw.decode("utf-8", "replace") + "\n")
+        raise HTTPException(503, "could not store the lead, retry later")
     return {"id": result["id"], "status": result["status"]}
 
 
-# Source 3: CSV import (event lists, exports)
+# Source 2: signed webhook (ad lead forms, chat tools, Zapier, n8n)
+@app.post("/webhooks/inbound")
+async def from_webhook(raw: bytes = Depends(verified_body)):
+    try:
+        lead = pipeline.LeadIn.model_validate_json(raw)
+    except ValidationError as exc:
+        queue_error("validate", "ValidationError", raw.decode("utf-8", "replace"))
+        raise HTTPException(422, [e["msg"] for e in exc.errors()])
+    return await store(lead, "webhook", raw)
+
+
+# Source 3: Instagram-style payloads (DM, comment, lead form)
+@app.post("/webhooks/instagram")
+async def from_instagram(raw: bytes = Depends(verified_body)):
+    try:
+        lead = instagram.normalise(json.loads(raw))
+    except (ValueError, KeyError, TypeError) as exc:
+        queue_error("validate", type(exc).__name__, raw.decode("utf-8", "replace"))
+        raise HTTPException(422, "not a recognised Instagram payload")
+    return await store(lead, "instagram_" + json.loads(raw)["type"], raw)
+
+
+# Source 4: CSV import (event lists, exports)
 @app.post("/api/import/csv", dependencies=[Depends(admin)])
 def from_csv(file: UploadFile):
     data = file.file.read(1_000_001)
@@ -146,6 +180,18 @@ class Reply(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
 
 
+@app.get("/api/errors", dependencies=[Depends(admin)])
+def list_errors():
+    with db.connect() as con:
+        return [dict(r) for r in con.execute("SELECT * FROM errors ORDER BY id DESC LIMIT 200")]
+
+
+@app.get("/api/audit", dependencies=[Depends(admin)])
+def list_audit():
+    with db.connect() as con:
+        return [dict(r) for r in con.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 200")]
+
+
 @app.post("/api/leads/{lead_id}/reply", dependencies=[Depends(admin)])
 def reply(lead_id: int, body: Reply):
     lead = pipeline.record_reply(lead_id, body.text)
@@ -159,8 +205,10 @@ def close(lead_id: int):
     with db.connect() as con:
         if not db.row(con, lead_id):
             raise HTTPException(404, "no such lead")
-        db.update(con, lead_id, status="closed", next_followup_at=None)
-        db.event(con, lead_id, "closed", "by team")
+        try:
+            set_status(con, lead_id, "closed", "by team", next_followup_at=None, plan=None)
+        except InvalidTransition as exc:
+            raise HTTPException(409, str(exc))
     return {"status": "closed"}
 
 

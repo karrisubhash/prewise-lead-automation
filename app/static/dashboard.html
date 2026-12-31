@@ -32,10 +32,10 @@ async function load() {
   const leads = await api('/api/leads'); $('rows').replaceChildren();
   for (const l of leads) {
     const tr = $('rows').insertRow();
-    cell(tr, l.id); cell(tr, [l.name, l.company, l.email, l.phone].filter(Boolean).join(' · '));
-    cell(tr, l.sources); cell(tr, `${l.score} ${l.band}`, l.band);
+    cell(tr, l.id); cell(tr, [l.name, l.company, l.email, l.phone, l.instagram && '@' + l.instagram].filter(Boolean).join(' · '));
+    cell(tr, l.sources); cell(tr, `${l.score} ${l.band} (conf. ${l.confidence ?? '-'})`, l.band);
     cell(tr, JSON.parse(l.reasons || '[]').join(', '));
-    cell(tr, l.status + (l.handover_reason ? ': ' + l.handover_reason : '') + (l.followups_sent ? ` (${l.followups_sent} sent)` : ''));
+    cell(tr, l.status.replaceAll('_', ' ') + (l.handover_reason ? ': ' + l.handover_reason : '') + (l.followups_sent ? ` (${l.followups_sent} sent)` : ''));
     const td = cell(tr, '');
     button(td, 'History', async () => {
       const ev = await api(`/api/leads/${l.id}/events`);
